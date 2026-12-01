@@ -1,6 +1,6 @@
-# Work carried on `local` that is not in Blaizzy/mlx-vlm
+# Work carried on `local` that is not in Neywa-Labs/mlx-vlm (formerly Blaizzy/mlx-vlm)
 
-`local` = upstream release tag + the commits below. `main` mirrors `Blaizzy/mlx-vlm` `main`
+`local` = upstream release tag + the commits below. `main` mirrors the upstream `main` (Neywa-Labs/mlx-vlm)
 (fast-forward only; reset once on 2026-10-16, old tip tagged `archive/main-pre-sync-b39e1df`).
 
 | What | Branch | Upstream status |
@@ -27,3 +27,15 @@ loader refactor, so it is superseded (checked against v0.7.8); the commit surviv
 - Tests: both sides kept.
 
 Status of the carried topics against v0.7.12: tekken serving, the BOS fix and the `--reasoning-parser` grammar are still ours; upstream now honours `chat_template_kwargs.enable_thinking` only, while the topic also passes the other keys to the template; the MiniCPM5 parser upstream (`mlx_vlm/tools/parsers/minicpm5.py`) still parses with `xml.etree.ElementTree`, so the tolerant-value topic is still needed.
+
+## Merge of upstream v0.8.1 (Neywa-Labs, 2026-12)
+
+`local` now contains upstream `v0.8.1` (`36494b42c`) by a merge commit (branch `merge/upstream-v0.8.1`; history kept, no force-push). Upstream's current identity is Neywa-Labs/mlx-vlm. Four files conflicted:
+
+- `utils.py` (`load`): upstream's loading-progress structure with our `processor_kwargs` (options consumed by `load_model` only are not passed to the processor/image-processor loaders: tekken serving).
+- `responses_state.py`: both sides kept; upstream's `_parse_response_template` is split out of `_split_thinking`, which keeps our `prompt_opened_thinking` and the `--reasoning-parser` grammar after the template parse; `make_tool_thinking_state` and upstream's `_reasoning_content_template` both stay; `_response_output_items_from_text` takes `prompt_opened_thinking`, `use_template_content` and `finish_reason`.
+- `openai.py`: the Responses calls pass our `prompt_opened_thinking` next to upstream's `finish_reason`; chat completions take upstream's template-first split (its fallback `_split_thinking` receives the same `prompt_has_open_thinking` value).
+- `tests/test_server.py`: both sides kept.
+
+All four carried topics still hold on v0.8.1: tekken/Devstral serving, no duplicate chat BOS, tolerant MiniCPM5 parameter parsing, and the `--reasoning-parser` grammar with all `chat_template_kwargs` (null `enable_thinking` precedence; a tool call inside a second leading thinking block neither runs nor streams, chat and Responses). `mlx_vlm/tests/test_processors.py` + `test_server.py` pass in full (2277 passed, 36 skipped) with no deselection.
+
