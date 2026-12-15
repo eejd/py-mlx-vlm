@@ -18,6 +18,7 @@ logger = logging.getLogger("mlx_vlm.server")
 
 RESPONSE_STORE_LIMIT = int(os.environ.get("MLX_VLM_RESPONSE_STORE_LIMIT", "1024"))
 _CONTENT_MARKERS = ("<|START_TEXT|>", "<|END_TEXT|>")
+_REASONING_FIELDS = ("reasoning_content", "reasoning", "thinking")
 
 # Names follow vLLM / SGLang / vllm-mlx.
 REASONING_PARSERS = {"qwen3": ("<think>", "</think>")}
@@ -225,17 +226,14 @@ class ResponseTemplateStreamState:
         for event in events:
             event_type = event.get("type")
             field = event.get("field")
-            if event_type == "region_close" and field in (
-                "reasoning",
-                "reasoning_content",
-            ):
+            if event_type == "region_close" and field in _REASONING_FIELDS:
                 thinking_closed = True
             if event_type != "region_chunk":
                 continue
             chunk = event.get("text")
             if not chunk:
                 continue
-            if field in ("reasoning", "reasoning_content"):
+            if field in _REASONING_FIELDS:
                 reasoning.append(chunk)
             elif field == "content":
                 content.append(chunk)
@@ -405,7 +403,7 @@ def make_tool_thinking_state(
     return state_cls(starts_in_thinking, thinking_start_token, thinking_end_token)
 
 
-_SPLIT_FIELDS = ("content", "reasoning", "reasoning_content")
+_SPLIT_FIELDS = ("content", *_REASONING_FIELDS)
 _REGION_KEYS = ("open", "open_pattern", "close", "close_pattern", "repeats")
 
 
@@ -686,12 +684,14 @@ def _parse_response_template(
             )
             # A turn of tool calls alone is a decoded turn with no content.
             if isinstance(parsed, dict) and (
-                "content" in parsed
-                or "reasoning" in parsed
-                or "reasoning_content" in parsed
+                any(field in parsed for field in _SPLIT_FIELDS)
                 or parsed.get("tool_calls")
             ):
-                reasoning = parsed.get("reasoning_content") or parsed.get("reasoning")
+                reasoning = (
+                    parsed.get("reasoning_content")
+                    or parsed.get("reasoning")
+                    or parsed.get("thinking")
+                )
                 content = parsed.get("content")
                 if reasoning is None or isinstance(reasoning, str):
                     if content is None or isinstance(content, str):
