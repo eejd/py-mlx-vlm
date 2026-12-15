@@ -39,3 +39,17 @@ Status of the carried topics against v0.7.12: tekken serving, the BOS fix and th
 
 All four carried topics still hold on v0.8.1: tekken/Devstral serving, no duplicate chat BOS, tolerant MiniCPM5 parameter parsing, and the `--reasoning-parser` grammar with all `chat_template_kwargs` (null `enable_thinking` precedence; a tool call inside a second leading thinking block neither runs nor streams, chat and Responses). `mlx_vlm/tests/test_processors.py` + `test_server.py` pass in full (2277 passed, 36 skipped) with no deselection.
 
+## Merge of upstream v0.8.3 (Neywa-Labs, 2026-12-15)
+
+`local` now contains upstream `v0.8.3` (`d3effe6db`, peeled tag object) by a merge commit (branch `update/2094-v0.8.3`, merged into `origin/local` from `7db2df75`; history kept, no force-push, no tag cut here). `v0.7.12-local01` (`0a03e9f9`) and `7db2df75` remain ancestors. `LOCAL_PATCHES.md` does not exist in this fork; this file is the record. Two files conflicted:
+
+- `server/responses_state.py`: both sides kept. Our `make_tool_thinking_state`, `get_server_reasoning_parser` and `REASONING_PARSERS` stay; `_SPLIT_FIELDS` takes upstream's `("content", *_REASONING_FIELDS)` (upstream `35bdb9bc`, #2896), which adds `thinking` to the split fields.
+- `tests/test_server.py`: both sides kept; upstream's `test_thinking_stream_markers`-field parametrization is kept above our `--reasoning-parser`/`chat_template_kwargs` tests.
+
+Upstream changes that auto-merged into preserved files (`server/generation.py`, `utils.py`, `generate/dispatch.py`, `server/cli.py`) keep our `prompt_starts_with_bos`, `processor_kwargs` and `chat_template_kwargs` call sites. `tools/parsers/minicpm5.py`, `models/mistral3/processing_mistral3.py` and `server/schemas.py` resolve byte-identical to `local`, so the tolerant MiniCPM5 values, tekken processing and null `enable_thinking` precedence are unchanged. The MiniCPM5 parser still uses `xml.etree`, so that topic is still needed.
+
+Verified on the merge (`/opt/local/bin/python3.14 -m pytest mlx_vlm/tests/test_server.py mlx_vlm/tests/test_processors.py mlx_vlm/tests/test_cli.py`): no failures; the model-download tests were not run. Dependency note: 0.8.3 imports `httpx` directly, so the MacPorts port adds `py${python.version}-httpx`.
+
+Superseded by upstream: none of the carried topics. Upstream `35bdb9bc` (#2896) took over the reasoning-field tuple in `_SPLIT_FIELDS`; our `--reasoning-parser` grammar still owns the split.
+
+

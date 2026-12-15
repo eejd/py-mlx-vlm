@@ -24,7 +24,11 @@ from .generation import (
 from .model_discovery import MODEL_PATHS_ENV
 from .responses_state import REASONING_PARSERS, get_server_reasoning_parser
 from .runtime import runtime
-from .runtime_config import RuntimeConfig
+from .runtime_config import (
+    DEFAULT_EMBEDDING_IMAGE_BATCH_SIZE,
+    RuntimeConfig,
+    positive_int,
+)
 
 DEFAULT_SERVER_HOST = "0.0.0.0"
 DEFAULT_SERVER_PORT = 8080
@@ -105,6 +109,14 @@ def main():
         type=str,
         default=None,
         help="Pre-load an embedding model at startup.",
+    )
+    parser.add_argument(
+        "--embedding-image-batch-size",
+        type=positive_int,
+        default=os.environ.get(
+            "MLX_VLM_EMBEDDING_IMAGE_BATCH_SIZE", DEFAULT_EMBEDDING_IMAGE_BATCH_SIZE
+        ),
+        help="Maximum images per embedding batch (default: %(default)s); must be positive.",
     )
     parser.add_argument(
         "--decision-model",
@@ -429,6 +441,9 @@ def main():
         os.environ["MLX_VLM_PRELOAD_STT_MODEL"] = args.stt_model
     if args.embedding_model:
         os.environ["MLX_VLM_PRELOAD_EMBEDDING_MODEL"] = args.embedding_model
+    os.environ["MLX_VLM_EMBEDDING_IMAGE_BATCH_SIZE"] = str(
+        args.embedding_image_batch_size
+    )
     if args.decision_model:
         os.environ["MLX_VLM_PRELOAD_DECISION_MODEL"] = args.decision_model
     if args.reranker_model:
