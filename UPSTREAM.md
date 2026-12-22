@@ -52,4 +52,26 @@ Verified on the merge (`/opt/local/bin/python3.14 -m pytest mlx_vlm/tests/test_s
 
 Superseded by upstream: none of the carried topics. Upstream `35bdb9bc` (#2896) took over the reasoning-field tuple in `_SPLIT_FIELDS`; our `--reasoning-parser` grammar still owns the split.
 
+## Merge of upstream v0.8.6 (Neywa-Labs, 2026-12)
+
+`local` now contains upstream `v0.8.6` (`aaa362c0`) by a real merge commit on `integrate/v0.8.6`, based on `origin/local` (`0a5d2266`); history kept, no force-push, no tag cut here. Source: Neywa-Labs/mlx-vlm@aaa362c0. Four files conflicted:
+
+- `utils.py`: upstream's `processor_kwargs` filtering is kept; the tekken `NaiveStreamingDetokenizer` fallback in `load_processor` is kept.
+- `server/generation.py`: the BOS decision is upstream's `should_add_special_tokens(model_type, processor, prompt)`, which already returns False when `prompt_starts_with_bos(prompt, processor)` holds; our separate `prompt_starts_with_bos` check is dropped as redundant. The no-double-BOS behaviour of `topic/chat-template-no-double-bos` is therefore carried by upstream's function, and `test_processors.py` still covers it.
+- `tools/parsers/mistral.py`: upstream's tekken parallel-call decoding is kept; our JSON-array string-argument handling and malformed-input errors are kept.
+- `server/responses_state.py`: `_split_partial` becomes a static helper with an explicit `check_header` argument, so our whole-reply splitter can keep calling it unbound.
+
+Dependency bounds declared by v0.8.6 (`requirements.txt`): `mlx>=0.32.4`, `transformers>=5.14.0`, `datasets>=4.0.0`, `llguidance>=1.7.0`, `mlx-audio>=0.6.2`, `opencv-python>=4.12.0.88`, `cryptography>=43.0.0`, `httpx>=0.28.1`, `miniaudio>=1.59`, `Pillow>=10.3.0`, `starlette>=1.0.1`, `websockets>=14.0`, plus unpinned `jinja2`, `sentencepiece`, `tqdm`, `requests`, `fastapi`, `python-multipart`, `uvicorn`, `numpy`. No direct tokenizers pin; it is constrained through transformers. The local MLX 0.32.5 line and transformers 5.27.1 satisfy these. The port must declare the same floors; this was not checked against the Portfile here.
+
+Verification (`/opt/local/bin/python3.14`, interpreter with `PYTHONPATH` set inline to the worktree and `/tmp/llm1127/tok0233`; import check confirmed `tokenizers 0.23.3` from the override, `transformers 5.27.1` and `mlx_vlm` from the worktree):
+
+- `pytest mlx_vlm/tests/test_mistral5.py mlx_vlm/tests/test_processors.py mlx_vlm/tests/test_generation_stream.py mlx_vlm/tests/test_server.py`: 13 failed, 2621 passed, 34 skipped.
+- The same `test_processors.py` on untouched `aaa362c0` (extracted with `git archive`): 13 failed, 814 passed, 11 skipped. The failing tests are the same families (granite_docling x2, embedding_gemma2 x9, dots_ocr x2), so they are pre-existing with transformers 5.27.1, not from the merge. The failing ids were compared by family and count, not by a full id diff.
+- Static import check of `mlx_vlm` names imported by the consumers: vllm-metal (`mlx-vlm==0.8.3`, tag `v0.8.3`) and omlx (`36494b42`). Every non-submodule name that the pin defines is still defined in merged HEAD. Static only; not a runtime check.
+
+Not verified: the model-download tests were not run, nothing was loaded or served, and the MacPorts port was not built or installed.
+
+Superseded by upstream: none claimed by this merge. The carried topics were checked only through the tests above.
+
+
 
