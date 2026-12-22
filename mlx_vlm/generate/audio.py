@@ -198,7 +198,7 @@ def _generate_joint_audio(
         videos=video or None,
         prompts=prompt,
         add_special_tokens=should_add_special_tokens(
-            model.config.model_type, processor
+            model.config.model_type, processor, prompt
         ),
         **kwargs,
     )

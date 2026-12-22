@@ -12,7 +12,7 @@ import traceback
 import uuid
 from contextlib import asynccontextmanager
 from dataclasses import asdict, dataclass, is_dataclass
-from typing import Any, Dict, List, Literal, Optional
+from typing import Any, Dict, List, Literal, Optional, get_args
 
 import mlx.core as mx
 import numpy as np
@@ -28,6 +28,7 @@ from mlx_audio.audio_io import write as audio_write
 from pydantic import Field
 
 from .._stream_cleanup import clear_mlx_streams
+from .audio_speaker_sessions import LiveDiarization
 from .runtime import runtime
 from .schemas import FlexibleBaseModel
 
@@ -59,6 +60,16 @@ class AudioSpeechRequest(FlexibleBaseModel):
     verbose: bool = False
 
 
+TranscriptMode = Literal["verbatim", "clean"]
+
+
+def _form_transcript_mode(form) -> Optional[TranscriptMode]:
+    value = form.get("transcript_mode")
+    if value is not None and value not in get_args(TranscriptMode):
+        raise HTTPException(400, "transcript_mode must be verbatim or clean")
+    return value
+
+
 class AudioTranscriptionRequest(FlexibleBaseModel):
     model: str
     task: Optional[str] = None
@@ -75,6 +86,7 @@ class AudioTranscriptionRequest(FlexibleBaseModel):
     context: Optional[str] = None
     prefill_step_size: int = 2048
     text: Optional[str] = None
+    transcript_mode: Optional[TranscriptMode] = None
     word_timestamps: bool = False
     timestamp_granularities: Optional[List[str]] = Field(default=None)
 
@@ -182,6 +194,7 @@ class AudioRequestQueue:
         self._outstanding = 0
         self._realtime_reserved = False
         self._active_request = None
+        self.speaker_sessions = LiveDiarization()
         self._thread = threading.Thread(target=self._run, daemon=True)
         self._thread.start()
 
@@ -236,6 +249,7 @@ class AudioRequestQueue:
         try:
             self._run_impl()
         finally:
+            self.speaker_sessions.streams.clear()
             clear_mlx_streams()
 
     def _run_impl(self) -> None:
@@ -262,7 +276,7 @@ class AudioRequestQueue:
                 elif request.kind in ("diarization", "speaker_embedding"):
                     from .audio_speakers import run_request
 
-                    run_request(request, get_cached_model)
+                    run_request(request, get_cached_model, self.speaker_sessions)
                 elif request.kind == "diarized_stt":
                     from .audio_diarized import run_request
 
@@ -284,6 +298,9 @@ class AudioRequestQueue:
                         request.mark_ready(error)
                     request.emit_error(error)
                 if request.kind in ("diarization", "speaker_embedding", "diarized_stt"):
+                    options = request.payload.live_options
+                    if request.cancel_event.is_set() and options is not None:
+                        self.speaker_sessions.streams.pop(options.stream_id, None)
                     request.payload.close()
                 request.emit_done()
                 mx.clear_cache()
@@ -517,6 +534,7 @@ async def _parse_transcription_request(
         context=_clean_form_value(form.get("context")),
         prefill_step_size=_form_int(form.get("prefill_step_size"), default=2048),
         text=_clean_form_value(form.get("text")),
+        transcript_mode=_form_transcript_mode(form),
         word_timestamps=_form_bool(form.get("word_timestamps"), default=False),
         timestamp_granularities=timestamp_granularities or None,
     )
@@ -678,6 +696,15 @@ def _build_stt_generate_kwargs(
     prompt = request.prompt
     accepted = _callable_parameters(model.generate)
     params = accepted["params"] if accepted is not None else {}
+
+    # A generic **kwargs wrapper can silently ignore this preference.
+    mode = params.get("transcript_mode")
+    if request.transcript_mode is not None:
+        if mode is None or mode.kind not in (
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            inspect.Parameter.KEYWORD_ONLY,
+        ):
+            raise HTTPException(400, "Selected model does not support transcript_mode.")
 
     # Omit the argument when the backend declares a default (including None).
     # Keep the server fallback for required parameters and **kwargs wrappers.
