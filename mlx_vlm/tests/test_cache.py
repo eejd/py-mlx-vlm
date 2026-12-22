@@ -83,6 +83,7 @@ from mlx_vlm.models.qwen4_exp.language import (
     QSAQuantizedKVCache,
     Qwen4ExpAttention,
 )
+from mlx_vlm.models.qwen4_exp.qsa_kernel import dispatch_qsa_attention
 from mlx_vlm.models.unlimited_ocr.language import RingSlidingKVCache
 from mlx_vlm.models.z1t.language import AFTConv, Z1TCache
 from mlx_vlm.speculative import dflash
@@ -1140,7 +1141,7 @@ def test_qwen3_5_padding_mask_follows_in_place_updates(factory, trigger):
 
 @pytest.mark.parametrize("window", [4, 8, 16])
 @pytest.mark.parametrize("prefix_length", [0, 3, 8, 20])
-@pytest.mark.parametrize("parts", [(3, 1), (1, 1, 1, 1)])
+@pytest.mark.parametrize("parts", [(3, 1), (1, 3), (1, 1, 1, 1)])
 @pytest.mark.parametrize("right_padded", [False, True])
 def test_batch_rotating_masks_match_prefill_and_decode_layouts(
     window, prefix_length, parts, right_padded
@@ -1313,6 +1314,17 @@ def test_cache_position_offset_includes_batch_padding(rotating):
     assert cache.offset.tolist() == [19, 18]
 
 
+def test_prompt_cache_limit_requires_opt_in_for_custom_layouts():
+    custom = [ArraysCache(2), KVCache()]
+    model = NS(layers=[object(), object()], make_cache=lambda: custom)
+    assert C.make_prompt_cache(model, max_kv_size=8) is custom
+
+    model.supports_rotating_kv_cache = True
+    assert C.make_prompt_cache(model) is custom
+    with pytest.raises(ValueError, match="positive"):
+        C.make_prompt_cache(model, max_kv_size=0)
+
+
 @pytest.mark.parametrize("max_kv_size", [None, 1024])
 def test_generation_forwards_max_kv_size(max_kv_size):
     class Model(nn.Module):
@@ -1481,6 +1493,32 @@ def test_finalize_noop_without_prepare():
     assert cache.left_padding.tolist() == before
 
 
+@pytest.mark.parametrize("container", [list, tuple])
+@pytest.mark.parametrize("bits", [2, 3, 4, 5, 6, 8])
+def test_uniform_kv_memory_profile_accepts_packed_sequences(container, bits):
+    cache = C.QuantizedKVCache(group_size=64, bits=bits)
+    keys = mx.ones((1, 2, 17, 256), dtype=mx.float16)
+    values = mx.ones((1, 2, 17, 128), dtype=mx.float16)
+    cache.update_and_fetch(keys, values)
+    cache.keys = container(cache.keys)
+    cache.values = container(cache.values)
+    mx.eval(cache.keys, cache.values)
+
+    capacity = cache.keys[0].shape[2]
+    allocated = sum(part.nbytes for part in (*cache.keys, *cache.values))
+    assert cache.offset == 17 < capacity
+    profile = cache.memory_profile(cache.offset)
+    assert profile.source_bytes == allocated
+    assert profile.bytes_per_token == allocated / capacity
+    assert profile.step == cache.step
+    assert profile.footprint(cache.offset) == allocated
+    assert profile.footprint(capacity + 1) == 2 * allocated
+
+    profiles = cache_memory_components([cache], cache.offset)
+    assert profiles == [profile]
+    assert not profiles[0].fallback
+
+
 @pytest.mark.parametrize("batched", [False, True])
 @pytest.mark.parametrize("head_dim", [128, 256])
 @pytest.mark.parametrize("bits", [2, 3, 4, 5, 6, 8])
@@ -1505,6 +1543,282 @@ GROUP = 64
 def test_str_passthrough():
     scores = mx.zeros((2, 8, 2, 4, 4))
     assert align_attention_mask_to_scores("causal", scores) == "causal"
+
+
+@pytest.mark.parametrize(
+    "bits,scheme,key_chunk_size",
+    [
+        (4, "uniform", None),
+        (8, "uniform", None),
+        (4, "turboquant", None),
+        (3.5, "turboquant", None),
+        (4, "turboquant", 8),
+        (3.5, "turboquant", 8),
+    ],
+)
+@pytest.mark.parametrize("dtype", [mx.float32, mx.bfloat16])
+@pytest.mark.parametrize("query_heads", [2, 6])
+@pytest.mark.parametrize("length,sink_kind", [(1, "head"), (19, "query")])
+def test_quantized_attention_sinks_match_float_reference_without_unpacking(
+    bits, scheme, key_chunk_size, dtype, query_heads, length, sink_kind, monkeypatch
+):
+    mx.random.seed(123)
+    batch, kv_heads, tokens, dim = 2, 2, 23, 64
+    keys, values = (
+        mx.random.normal((batch, kv_heads, tokens, dim)).astype(dtype) for _ in range(2)
+    )
+    queries = mx.random.normal((batch, query_heads, length, dim)).astype(dtype)
+    if scheme == "uniform":
+        cache = C.BatchQuantizedKVCache([3, 0], group_size=64, bits=bits)
+        packed_keys, packed_values = cache.update_and_fetch(keys, values)
+        keys, values = (
+            mx.dequantize(*state, group_size=64, bits=bits)
+            for state in (packed_keys, packed_values)
+        )
+    else:
+        cache = tq.BatchTurboQuantKVCache([3, 0], bits=bits)
+        packed_keys, packed_values = cache.update_and_fetch(keys, values)
+        keys, values = cache.dequantize(packed_keys, packed_values)
+        if key_chunk_size is not None:
+            # Also exercise online normalization over multiple query/key chunks.
+            cache.decode_key_chunk_size = cache.prefill_key_chunk_size = key_chunk_size
+            cache.prefill_query_block_size = 4
+
+    allowed = create_causal_mask(
+        length, offset=tokens - length, left_padding=mx.array([3, 0])
+    )
+    if sink_kind == "query":
+        mask = mx.where(
+            allowed, mx.random.normal((batch, query_heads, length, tokens)), -mx.inf
+        )
+        # No real keys are visible to this query; all probability belongs to its sink.
+        mask[0, :, 0, :] = -mx.inf
+        sinks = mx.random.normal((batch, query_heads, length, 1)) * 3
+    else:
+        mask = allowed
+        sinks = mx.linspace(-80, 80, query_heads)
+    repeats = query_heads // kv_heads
+    reference_keys = mx.repeat(keys.astype(mx.float32), repeats, axis=1)
+    reference_values = mx.repeat(values.astype(mx.float32), repeats, axis=1)
+    scores = (queries.astype(mx.float32) * dim**-0.5) @ reference_keys.swapaxes(-1, -2)
+    scores = (
+        mx.where(mask, scores, -mx.inf) if mask.dtype == mx.bool_ else scores + mask
+    )
+    sink_logits = sinks[None, :, None, None] if sink_kind == "head" else sinks
+    sink_logits = mx.broadcast_to(sink_logits, (*scores.shape[:-1], 1))
+    weights = mx.softmax(
+        mx.concatenate([scores, sink_logits], axis=-1), axis=-1, precise=True
+    )[..., :-1]
+    expected = (weights @ reference_values).astype(dtype)
+    mx.eval(expected)
+
+    def forbid(*args, **kwargs):
+        raise AssertionError(
+            "Quantized attention materialized floating-point KV tensors"
+        )
+
+    monkeypatch.setattr(mx, "dequantize", forbid)
+    if scheme == "turboquant":
+        monkeypatch.setattr(cache, "dequantize", forbid)
+        if mx.metal.is_available() and mx.default_device() == mx.gpu:
+            monkeypatch.setattr(tq, "_unpack_lowbit", forbid)
+    actual = scaled_dot_product_attention(
+        queries,
+        packed_keys,
+        packed_values,
+        cache,
+        scale=dim**-0.5,
+        mask=mask,
+        sinks=sinks,
+    )
+    tolerance = 2e-2 if dtype == mx.bfloat16 else 2e-5
+    assert actual.shape == queries.shape and actual.dtype == dtype
+    assert mx.all(mx.isfinite(actual)).item()
+    np.testing.assert_allclose(
+        np.array(actual.astype(mx.float32)),
+        np.array(expected.astype(mx.float32)),
+        atol=tolerance,
+        rtol=tolerance,
+    )
+    if sink_kind == "query":
+        assert mx.array_equal(actual[0, :, 0], mx.zeros_like(actual[0, :, 0])).item()
+
+
+@pytest.mark.parametrize(
+    "dim,value_dim,repeats,length,tokens,key_bits,value_bits",
+    [
+        (32, 32, 1, 1, 1, 2, 4),
+        (64, 64, 5, 7, 37, 3, 4),
+        (96, 96, 6, 3, 65, 4, 4),
+        (128, 128, 8, 1, 33, 8, 3),
+        (256, 256, 3, 5, 67, 4, 4),
+        (512, 512, 1, 3, 39, 3, 4),
+        (128, 64, 5, 7, 2051, 4, 4),
+        (64, 64, 3, 5, 41, 3.5, 3.5),
+    ],
+)
+@pytest.mark.parametrize(
+    "mask_kind,sink_kind",
+    [(None, None), ("causal", "head"), ("bool", "query"), ("bias", "query")],
+)
+def test_turboquant_packed_attention_geometries(
+    dim,
+    value_dim,
+    repeats,
+    length,
+    tokens,
+    key_bits,
+    value_bits,
+    mask_kind,
+    sink_kind,
+    monkeypatch,
+):
+    mx.random.seed(42)
+    batch, kv_heads = 2, 2
+    heads = kv_heads * repeats
+    cache = tq.BatchTurboQuantKVCache(
+        [0, 0], bits=4, key_bits=key_bits, value_bits=value_bits
+    )
+    queries = mx.random.normal((batch, heads, length, dim))
+    keys, values = cache.update_and_fetch(
+        mx.random.normal((batch, kv_heads, tokens, dim)),
+        mx.random.normal((batch, kv_heads, tokens, value_dim)),
+    )
+    float_keys, float_values = cache.dequantize(keys, values)
+    mask = mask_kind
+    allowed = mx.arange(tokens)[None, :] <= mx.arange(tokens - length, tokens)[:, None]
+    if mask_kind in ("bool", "bias"):
+        allowed = mx.broadcast_to(allowed, (batch, 1, length, tokens))
+        allowed[0, :, 0, :] = False
+        mask = (
+            allowed
+            if mask_kind == "bool"
+            else mx.where(
+                allowed, mx.random.normal((batch, heads, length, tokens)), -mx.inf
+            )
+        )
+    sinks = None
+    if sink_kind is not None:
+        sinks = (
+            mx.linspace(-80, 80, heads)
+            if sink_kind == "head"
+            else mx.random.normal((batch, heads, length, 1)) * 3
+        )
+    scores = (queries * dim**-0.5) @ mx.repeat(float_keys, repeats, axis=1).swapaxes(
+        -1, -2
+    )
+    if mask_kind == "causal":
+        scores = mx.where(allowed, scores, -mx.inf)
+    elif mask_kind == "bool":
+        scores = mx.where(mask, scores, -mx.inf)
+    elif mask_kind == "bias":
+        scores = scores + mask
+    if sinks is not None:
+        sink_logits = sinks[None, :, None, None] if sink_kind == "head" else sinks
+        sink_logits = mx.broadcast_to(sink_logits, (*scores.shape[:-1], 1))
+        scores = mx.concatenate([scores, sink_logits], axis=-1)
+    weights = mx.softmax(scores, axis=-1, precise=True)[..., :tokens]
+    expected = weights @ mx.repeat(float_values, repeats, axis=1)
+    mx.eval(expected)
+
+    def forbid(*args, **kwargs):
+        raise AssertionError("Packed attention unpacked the KV cache")
+
+    monkeypatch.setattr(cache, "dequantize", forbid)
+    if mx.metal.is_available() and mx.default_device() == mx.gpu:
+        monkeypatch.setattr(tq, "_unpack_lowbit", forbid)
+    actual = cache.quantized_attention(
+        queries, keys, values, scale=dim**-0.5, mask=mask, sinks=sinks
+    )
+    assert actual.shape == (batch, heads, length, value_dim)
+    np.testing.assert_allclose(
+        np.array(actual), np.array(expected), rtol=2e-5, atol=2e-5
+    )
+
+
+@pytest.mark.parametrize(
+    "dtype,sink_dtype",
+    [
+        (mx.float32, mx.float32),
+        (mx.bfloat16, mx.bfloat16),
+        (mx.bfloat16, mx.float32),
+        (mx.float32, mx.bfloat16),
+        (mx.float16, mx.float16),
+    ],
+)
+@pytest.mark.parametrize(
+    "mask_kind",
+    ["causal", "bool", "bias", "bias_input_dtype", "batch_3d", "grouped_5d"],
+)
+def test_turboquant_static_sink_prefill_matches_expanded_sinks(
+    dtype, sink_dtype, mask_kind
+):
+    mx.random.seed(42)
+    batch, kv_heads, heads, length, tokens, dim = 2, 2, 6, 7, 29, 64
+    cache = tq.BatchTurboQuantKVCache([3, 0], bits=4)
+    keys, values = cache.update_and_fetch(
+        *[
+            mx.random.normal((batch, kv_heads, tokens, dim)).astype(dtype)
+            for _ in range(2)
+        ]
+    )
+    queries = mx.random.normal((batch, heads, length, dim)).astype(dtype)
+    sinks = mx.linspace(-4, 4, heads).astype(sink_dtype)
+    mask = mask_kind
+    if mask_kind != "causal":
+        allowed = create_causal_mask(
+            length, offset=tokens - length, left_padding=mx.array([3, 0])
+        )
+        allowed[0, :, 0, :] = False
+        mask = (
+            allowed
+            if mask_kind in ("bool", "batch_3d")
+            else mx.where(
+                allowed, mx.random.normal((batch, heads, length, tokens)), -mx.inf
+            )
+        )
+        if mask_kind in ("bias_input_dtype", "grouped_5d"):
+            mask = mask.astype(dtype)
+    reference_mask = mask
+    if mask_kind == "batch_3d":
+        mask = mask[:, 0]
+    elif mask_kind == "grouped_5d":
+        mask = mask.reshape(batch, kv_heads, heads // kv_heads, length, tokens)
+
+    # Compare both sink representations to explicit FP32 normalization. Mixed
+    # sink/query dtypes must retain precision even when MLX's sink API rejects them.
+    float_keys, float_values = cache.dequantize(keys, values)
+    scores = (queries.astype(mx.float32) * dim**-0.5) @ mx.repeat(
+        float_keys, heads // kv_heads, axis=1
+    ).swapaxes(-1, -2)
+    if mask_kind == "causal":
+        allowed = (
+            mx.arange(tokens)[None, :] <= mx.arange(tokens - length, tokens)[:, None]
+        )
+        scores = mx.where(allowed, scores, -mx.inf)
+    elif reference_mask.dtype == mx.bool_:
+        scores = mx.where(reference_mask, scores, -mx.inf)
+    else:
+        scores += reference_mask
+    expanded = mx.broadcast_to(sinks[None, :, None, None], (batch, heads, length, 1))
+    weights = mx.softmax(
+        mx.concatenate([scores, expanded.astype(mx.float32)], axis=-1),
+        axis=-1,
+        precise=True,
+    )[..., :-1]
+    expected = weights @ mx.repeat(float_values, heads // kv_heads, axis=1)
+    tolerance = {mx.float32: 2e-5, mx.bfloat16: 2e-2, mx.float16: 2e-3}[dtype]
+    for logits in (sinks, expanded):
+        actual = scaled_dot_product_attention(
+            queries, keys, values, cache, scale=dim**-0.5, mask=mask, sinks=logits
+        )
+        assert actual.dtype == dtype and actual.shape == queries.shape
+        np.testing.assert_allclose(
+            np.array(actual.astype(mx.float32)),
+            np.array(expected),
+            atol=tolerance,
+            rtol=tolerance,
+        )
 
 
 def _quant_kv(B, n_kv, L, D, dtype=mx.float16):
@@ -2750,7 +3064,7 @@ def test_consumed_exact_merge_preserves_retained_apc_snapshots(managers):
         same_arrays(result.state, reference.state)
 
 
-@parametrize("kind", ["qsa", "deepseek", "composite", "ring-indexed"])
+@parametrize("kind", ["qsa", "deepseek", "composite", "ring-indexed", "ragged"])
 def test_disk_custom_state(kind, managers, monkeypatch):
     # This checks serialization, not the host-dependent disk admission guard.
     monkeypatch.setenv("APC_DISK_MIN_FREE_RAM_GB", "0")
@@ -2773,6 +3087,11 @@ def test_disk_custom_state(kind, managers, monkeypatch):
             (1, 6, 2)
         )
         caches, length = [C.CacheList(rotating, *pools)], 40
+    elif kind == "ragged":
+        caches, length = [
+            sample("RaggedKVCache", 12),
+            sample("RotatingKVCache", 12),
+        ], 12
     elif kind == "composite":
         caches, length = [
             (sample("SimpleKVCache", 12), C.SimpleKVCache()),
@@ -3637,6 +3956,25 @@ def test_hybrid_prefix_generation(prefix_manager, model_name, tier, path):
     assert mx.array_equal(mx.argmax(cold, axis=-1), mx.argmax(warm, axis=-1)).item()
 
 
+def test_legacy_disk_prefix_joins_ragged_batch(managers, monkeypatch):
+    monkeypatch.setenv("APC_DISK_MIN_FREE_RAM_GB", "0")
+    monkeypatch.setenv("APC_EXACT_MIN_TOKENS", "1")
+    # Glimmer used plain KVCache for full attention before per-row rollback.
+    legacy = filled(C.KVCache(), 16)
+    restored, _ = disk_roundtrip(managers, list(range(16)), [legacy])
+    warm, _ = warm_exact([restored], [16])
+    active = filled(C.RaggedKVCache(), 8)
+    live, _ = warm_exact([[active]], [8])
+
+    (merged,) = _extend_cache(live, warm)
+    assert merged.offset.tolist() == [8, 16]
+    same_arrays(merged.extract(0).state, active.state)
+    same_arrays(merged.extract(1).state, legacy.state)
+
+
+@parametrize(
+    "cold_type,warm_idx", [(C.KVCache, 0), (C.RaggedKVCache, 0), (C.RaggedKVCache, 1)]
+)
 @parametrize(
     "kind,bits,split",
     [
@@ -3646,7 +3984,9 @@ def test_hybrid_prefix_generation(prefix_manager, model_name, tier, path):
         ("turbo", 3.5, True),
     ],
 )
-def test_packed_disk_and_batch(kind, bits, split, managers, monkeypatch):
+def test_packed_disk_and_batch(
+    kind, bits, split, cold_type, warm_idx, managers, monkeypatch
+):
     monkeypatch.setenv("APC_EXACT_CACHE_ENTRIES", "0")
     kwargs = {"bits": bits} | ({"key_bits": bits, "value_bits": bits} if split else {})
     source = filled(batch_cache(kind, **kwargs))
@@ -3667,9 +4007,13 @@ def test_packed_disk_and_batch(kind, bits, split, managers, monkeypatch):
     same_arrays(restored[0].state, snapshot[0].state)
     scheme = "uniform" if kind == "uniform" else "turboquant"
     config = dict(group_size=32, scheme=scheme, **kwargs)
-    warm, count = warm_exact([restored, [C.KVCache()]], [32, 0], kv_quant_config=config)
+    rows, lengths = [[cold_type()]], [0]
+    rows.insert(warm_idx, restored)
+    lengths.insert(warm_idx, 32)
+    warm, count = warm_exact(rows, lengths, kv_quant_config=config)
     assert count == 32 and type(warm[0]) is type(source)
-    same_arrays(warm[0].extract(0).state, expected.state)
+    assert warm[0].offset.tolist() == lengths
+    same_arrays(warm[0].extract(warm_idx).state, expected.state)
     if kind == "turbo":
         mx.eval(warm[0].update_and_fetch(*kv(1, batch=2)))
         assert warm[0]._idx == 33
@@ -4024,6 +4368,58 @@ def test_maybe_quantize_kv_cache_policy(mixed):
             )
         else:
             assert (entry.key_bits, entry.value_bits) == (3.0, 4.0)
+
+
+@pytest.mark.parametrize("container", [CacheList, list, tuple])
+@pytest.mark.parametrize("bits", [4, 8])
+def test_uniform_quantizes_nested_cache_preserving_other_state(container, bits):
+    global_kv = C.AttentionSinkKVCache()
+    window = C.AttentionSinkKVCache(4)
+    rotating = RotatingKVCache(max_size=4)
+    conv = ArraysCache(1)
+    conv[0] = mx.ones((1, 3, 64))
+    keys = mx.random.normal((1, 2, 8, 64)).astype(mx.bfloat16)
+    for entry in (global_kv, window, rotating):
+        entry.update_and_fetch(keys, keys)
+    leaves = [global_kv, window, rotating, conv]
+    nested = CacheList(*leaves) if container is CacheList else container(leaves)
+    prompt_cache = [CacheList(nested)]
+    options = dict(quantized_kv_start=9, kv_group_size=64, kv_bits=bits)
+    maybe_quantize_kv_cache(prompt_cache, **options)
+    assert prompt_cache[0][0][0] is global_kv
+    keys = keys[:, :, :1]
+    expected_k, expected_v = global_kv.update_and_fetch(keys, keys)
+    maybe_quantize_kv_cache(prompt_cache, **options)
+    converted = prompt_cache[0][0][0]
+    assert isinstance(converted, C.QuantizedKVCache)
+    assert (converted.offset, converted.bits, converted.group_size) == (9, bits, 64)
+    for expected, packed in zip((expected_k, expected_v), converted.state):
+        reference = mx.quantize(expected, group_size=64, bits=bits)
+        assert all(mx.array_equal(a, b).item() for a, b in zip(packed, reference))
+    maybe_quantize_kv_cache(prompt_cache, **options)
+    assert prompt_cache[0][0][0] is converted
+    for index, original in enumerate(leaves[1:], 1):
+        assert prompt_cache[0][0][index] is original
+    assert mx.array_equal(conv[0], mx.ones((1, 3, 64))).item()
+    assert window.size() == 4
+    assert window.max_size == 4
+
+
+@pytest.mark.parametrize("nested", [False, True])
+def test_uniform_uses_specialized_cache_converter(nested):
+    kv = QSAKVCache()
+    keys = mx.ones((1, 2, 4, 64))
+    kv.update_and_fetch(keys, keys)
+    kv.update_indexer(mx.ones((1, 4, 16)), mx.arange(4)[None])
+    prompt_cache = [CacheList(kv, ArraysCache(1)) if nested else kv]
+    maybe_quantize_kv_cache(
+        prompt_cache, quantized_kv_start=0, kv_group_size=64, kv_bits=8
+    )
+    actual = prompt_cache[0][0] if nested else prompt_cache[0]
+    assert isinstance(actual, QSAQuantizedKVCache)
+    assert actual.index_keys is kv.index_keys
+    assert actual.index_position_ids is kv.index_position_ids
+    assert actual.offset == 4
 
 
 def _turbo_quant_config(**overrides):
@@ -4940,6 +5336,66 @@ def test_ernie55_cache_merge_extract_filter_and_reset():
         model(inputs).logits,
         atol=2e-5,
         rtol=2e-5,
+    )
+
+
+@pytest.mark.parametrize(
+    "block_size,tail",
+    [(4, 3), (33, 32), (64, 0), (64, 32), (64, 33), (64, 40), (64, 63), (129, 128)],
+)
+@pytest.mark.parametrize("dtype", [mx.float16, mx.bfloat16])
+def test_qsa_indexed_kernel_attends_the_whole_incomplete_tail(block_size, tail, dtype):
+    if not mx.metal.is_available() or mx.default_device() != mx.gpu:
+        pytest.skip("The indexed QSA kernel needs the Metal backend")
+
+    mx.random.seed(17)
+    batch, q_heads, kv_heads, dim = 2, 4, 2, 64
+    length = 3 * block_size + tail
+    queries = mx.random.normal((batch, q_heads, 3, dim)).astype(dtype)
+    keys = mx.random.normal((batch, kv_heads, length, dim)).astype(dtype)
+    values = mx.random.normal(keys.shape).astype(dtype)
+    # Every query ends `tail` tokens into a block; the second row ends one
+    # token earlier, so the two rows hold different tails. -1 is an unused slot.
+    ends = np.arange(1, 4) * block_size + tail - np.array([[0], [1]])
+    blocks = np.array(
+        [[[0, -1], [1, 0], [2, 0]], [[-1, -1], [0, -1], [1, 0]]], dtype=np.int32
+    )
+
+    actual = dispatch_qsa_attention(
+        queries,
+        keys,
+        values,
+        mx.array(blocks),
+        mx.array(ends),
+        cache=None,
+        scale=dim**-0.5,
+        block_size=block_size,
+        causal=True,
+        mask=None,
+        mask_factory=lambda: pytest.fail("expected the indexed kernel"),
+    )
+
+    positions = np.arange(length)
+    visible = np.any(blocks[..., None] == positions // block_size, axis=-2)
+    visible |= positions >= ends[..., None] // block_size * block_size
+    visible &= positions < ends[..., None]
+    # Float64 NumPy keeps the reference independent of GPU matmul rounding.
+    repeats = q_heads // kv_heads
+    q, k, v = (
+        np.array(a.astype(mx.float32), dtype=np.float64)
+        for a in (queries, keys, values)
+    )
+    k, v = np.repeat(k, repeats, axis=1), np.repeat(v, repeats, axis=1)
+    scores = np.where(visible[:, None], (q * dim**-0.5) @ k.swapaxes(-1, -2), -np.inf)
+    weights = np.exp(scores - scores.max(axis=-1, keepdims=True))
+    expected = (weights / weights.sum(axis=-1, keepdims=True)) @ v
+
+    assert actual.shape == queries.shape and actual.dtype == dtype
+    np.testing.assert_allclose(
+        np.array(actual.astype(mx.float32)),
+        expected,
+        rtol=0.008 if dtype == mx.bfloat16 else 0.002,
+        atol=0.004 if dtype == mx.bfloat16 else 0.0005,
     )
 
 

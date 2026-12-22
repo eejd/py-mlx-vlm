@@ -70,6 +70,7 @@ MODEL_CONFIG = {
     "minicpmv4_7": MessageFormat.LIST_WITH_IMAGE_FIRST,
     "minicpm_ocr": MessageFormat.LIST_WITH_IMAGE_FIRST,
     "mistral3": MessageFormat.LIST_WITH_IMAGE_FIRST,
+    "mistral5": MessageFormat.LIST_WITH_IMAGE_FIRST,
     "mistral_large4": MessageFormat.LIST_WITH_IMAGE_FIRST,
     "glm4v": MessageFormat.LIST_WITH_IMAGE_FIRST,
     "glm4v_moe": MessageFormat.LIST_WITH_IMAGE_FIRST,
@@ -162,7 +163,7 @@ SINGLE_IMAGE_ONLY_MODELS = {
 }
 
 
-def extract_text_from_content(content: Any) -> str:
+def extract_text_from_content(content: Any, *, strip: bool = True) -> str:
     """
     Extract text from multimodal content.
 
@@ -177,6 +178,7 @@ def extract_text_from_content(content: Any) -> str:
 
     Args:
         content: Either a string or a list of content items
+        strip: Trim surrounding whitespace from joined text parts.
 
     Returns:
         A string containing only the text content
@@ -195,7 +197,8 @@ def extract_text_from_content(content: Any) -> str:
                     if text:
                         text_parts.append(text)
                 # Skip image_url, input_image, input_audio - these are handled separately
-        return " ".join(text_parts).strip() if text_parts else ""
+        text = " ".join(text_parts)
+        return text.strip() if strip else text
 
     # Fallback: convert to string (shouldn't happen in normal usage)
     return str(content) if content else ""
@@ -243,6 +246,13 @@ def normalize_image_content(content: Any) -> Union[str, List[Dict[str, Any]]]:
     return " ".join(part["text"] for part in parts).strip()
 
 
+def _dots_ocr_role_text(model_type: str, role: str, content: Any) -> Union[str, None]:
+    # The dots.ocr template concatenates these roles directly into the prompt.
+    if model_type.lower() == "dots_ocr" and role in ("system", "assistant"):
+        return extract_text_from_content(content, strip=False)
+    return None
+
+
 def _normalize_tool_message(message: Dict[str, Any]) -> Dict[str, Any]:
     """Copy a tool message and normalize fields consumed by chat templates."""
     normalized = dict(message)
@@ -272,6 +282,16 @@ def _normalize_tool_message(message: Dict[str, Any]) -> Dict[str, Any]:
         normalized_calls.append(tool_call)
 
     normalized["tool_calls"] = normalized_calls
+    return normalized
+
+
+def _format_tool_message(message: Dict[str, Any], model_type: str) -> Dict[str, Any]:
+    normalized = _normalize_tool_message(message)
+    text = _dots_ocr_role_text(
+        model_type, normalized.get("role", "user"), normalized.get("content")
+    )
+    if text is not None:
+        normalized["content"] = text
     return normalized
 
 
@@ -337,6 +357,10 @@ class MessageFormatter:
     ) -> Union[str, Dict[str, Any]]:
         """Format a message based on the model type."""
 
+        text = _dots_ocr_role_text(self.model_name, role, prompt)
+        if text is not None:
+            return {"role": role, "content": text}
+
         if isinstance(prompt, list):
             explicit_images = _content_media_count(
                 prompt, ("image", "image_url", "input_image")
@@ -376,6 +400,7 @@ class MessageFormatter:
             "minicpmv4_6",
             "minicpmv4_7",
             "minimax_m3_vl",
+            "muse_glimmer",
             "muse_spark",
             "muse_spark_open",
             "llava_onevision",
@@ -1110,7 +1135,7 @@ def apply_chat_template(
         # Single dict prompt
         role = prompt.get("role", "user")
         if "tool_calls" in prompt or "tool_call_id" in prompt or role == "tool":
-            messages.append(_normalize_tool_message(prompt))
+            messages.append(_format_tool_message(prompt, model_type))
         else:
             messages.append(
                 get_message_json(
@@ -1157,6 +1182,13 @@ def apply_chat_template(
             audio_counts[last_user_idx] = num_audios
 
         for i, p in enumerate(prompt):
+            message_kwargs = kwargs
+            if (
+                model_type == "muse_glimmer"
+                and i != last_user_idx
+                and kwargs.get("video")
+            ):
+                message_kwargs = {**kwargs, "video": None}
             if isinstance(p, str):
                 messages.append(
                     get_message_json(
@@ -1167,7 +1199,7 @@ def apply_chat_template(
                         num_images=image_counts[i],
                         num_audios=audio_counts[i],
                         image_offset=sum(image_counts[:i]),
-                        **kwargs,
+                        **message_kwargs,
                     )
                 )
             elif (role_content := _get_role_content(p)) is not None:
@@ -1178,7 +1210,7 @@ def apply_chat_template(
                     "tool_calls" in p or "tool_call_id" in p or role == "tool"
                 )
                 if has_tool_metadata:
-                    messages.append(_normalize_tool_message(p))
+                    messages.append(_format_tool_message(p, model_type))
                 else:
                     message = get_message_json(
                         model_type,
@@ -1191,7 +1223,7 @@ def apply_chat_template(
                         num_images=image_counts[i],
                         num_audios=audio_counts[i],
                         image_offset=sum(image_counts[:i]),
-                        **kwargs,
+                        **message_kwargs,
                     )
                     if isinstance(p, dict) and isinstance(message, dict):
                         # Templates replay earlier reasoning, e.g. with preserve_thinking

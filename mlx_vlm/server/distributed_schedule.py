@@ -149,14 +149,25 @@ class DistributedBatchScheduler:
         ]
         running = sum(len(rows) for _, rows in groups.values())
         capacity = None if limit is None else max(0, limit - running)
+        shutting_down = self.worker.shutdown_requested.is_set()
         states = self.exchange(
             {
                 "phase": "schedule",
                 "ready": list(self.signatures.items()),
                 "active": active,
                 "cancelled": sorted(generator._drain_cancellations()),
-                "cancelled_requests": self.worker.cancelled_requests(),
-                "stop": generator._stop,
+                "cancelled_requests": self.worker.cancelled_requests()
+                + (
+                    [
+                        info["request_id"].split(":", 1)[0]
+                        for _, rows in groups.values()
+                        for info in rows.values()
+                    ]
+                    + [request_id.split(":", 1)[0] for request_id in self.pending]
+                    if shutting_down
+                    else []
+                ),
+                "stop": generator._stop or shutting_down,
                 "error": self.error,
             }
         )
@@ -274,15 +285,8 @@ class DistributedBatchScheduler:
         if values:
             self.worker.inference_validated_at = time.time()
 
-    def abort(self, error, generator, groups):
-        generator._load_error = error
-        queued, _ = generator._collect_pending_requests(active=True)
-        queues = [item.rqueue for item in [*self.pending.values(), *queued]]
-        queues += [
-            info["rqueue"] for _, rows in groups.values() for info in rows.values()
-        ]
-        for queue in queues:
-            queue.put(error)
-            queue.put(None)
+    def fail_pending(self, error):
+        for request in self.pending.values():
+            request.fail(error)
         self.pending.clear()
         self.signatures.clear()
